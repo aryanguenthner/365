@@ -1,3 +1,4 @@
+# Ai Hardware Assessment
 echo "===== SYSTEM ====="
 sudo dmidecode -s system-product-name
 sudo dmidecode -s system-version
@@ -18,6 +19,6 @@ intel_gpu_top -L
 echo "===== STORAGE ====="
 lsblk -o NAME,SIZE,TYPE,MODEL
 
-echo "===== OLLAMA ====="
-ollama --version
-ollama list
+#echo "===== OLLAMA ====="
+#ollama --version
+#ollama list
