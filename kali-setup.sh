@@ -1,1121 +1,671 @@
-#!/usr/bin/env zsh
+#!/usr/bin/env bash
+################################################################################
+# Kali Linux setup and update script (Blue Team, Red Team, OSINT/CTI)
+#
+#   sudo ./kali-setup.sh              menu (or --setup when there is no terminal)
+#   sudo ./kali-setup.sh --check      report on update health, change no packages
+#   sudo ./kali-setup.sh --repair     undo damage left by older versions
+#   sudo ./kali-setup.sh --update     repair, then safely upgrade Kali
+#   sudo ./kali-setup.sh --setup      update, then install tools and settings
+#   sudo ./kali-setup.sh --extras     clone the extra Git repositories
+#   sudo ./kali-setup.sh --all        setup and extras
+#
+#   Add --reboot to restart at the end if nothing failed.
+#   Add --force  to allow an upgrade that the safety checks would refuse.
+#
+# Rules that keep Kali updatable. Please keep them when you edit this file:
+#   1. Prefer Kali's own packages, so "apt full-upgrade" maintains them.
+#   2. Never "dpkg -i" and never install a .deb built for another release.
+#   3. Simulate first. Installing a tool must never remove another package.
+#   4. Put settings in *.d drop-in files. Do not edit files a package owns.
+#   5. One failed tool is reported at the end. It never stops the script.
+################################################################################
 
-################################################
-# Kali Linux Blue Team, Red Team, OSINT CTI, Setup Automation Script
-# Last Updated 12/13/2025, minor evil updates, pay me later
-# Tested on Kali 2025.4 XFCE
-# Usage: sudo git clone https://github.com/aryanguenthner/365 /opt/365
-# chmod -R 777 /home/kali/ /opt/365
-# chmod a+x *.py *.sh /home/kali/ /opt/365
-# Run it: sudo time ./kali-setup.sh
-################################################
-echo
+set -uo pipefail     # no "set -e" on purpose, see rule 5
+umask 022
 
-# TODO: Create a splash screen with menu options
-# Menu options: 1 = Update Kali, 2 = Install kali Setup, 3 Install Kali Extra's, 4 Give me it all, the kitchen sink
+# --- Settings. Override like this: sudo TIMEZONE=UTC ./kali-setup.sh --setup ---
+TIMEZONE=${TIMEZONE:-America/Los_Angeles}
+DISABLE_IPV6=${DISABLE_IPV6:-yes}
+NET_OPTIMIZER=${NET_OPTIMIZER:-yes}
+NOPASSWD_SUDO=${NOPASSWD_SUDO:-yes}
+ROOT_SSH=${ROOT_SSH:-yes}
+AUTOLOGIN=${AUTOLOGIN:-yes}
+NMAP_BROWSER_UA=${NMAP_BROWSER_UA:-yes}
+INSTALL_APPS=${INSTALL_APPS:-yes}         # Chrome, Zoom, Discord, Slack, Claude...
+INSTALL_WKHTMLTOX=${INSTALL_WKHTMLTOX:-no} # abandoned upstream, Debian 12 build
+MIN_FREE_MB=${MIN_FREE_MB:-8000}          # free space on / needed to upgrade
 
-# Keep the screen on during install.
-xset s off            # Disable screensaver
-xset s noblank        # No screen blanking
-xset -dpms            # Disable DPMS power saving
+LOG_FILE=/var/log/kali-setup.log
+WORK_DIR=/var/cache/kali-setup
+KALI_KEY_FPR=827C8569F2518CC677FECA1AED65462EC8D5E4C5
+CLAUDE_KEY_FPR=31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
+SRC_DIR=/etc/apt/sources.list.d
 
-# Kali Internet Optimizer, Attempt to make the download/upload speed faster
-# Ensure /etc/sysctl.d/99-disable-ipv6.conf exists; create and apply it only if missing.
-set -euo pipefail
+# An upgrade that would remove one of these is refused.
+PROTECTED='^(kali-linux-(core|default|headless|large|everything)|kali-desktop-[a-z0-9]+|kali-archive-keyring|kali-defaults(-desktop)?|linux-image-(amd64|arm64)|apt|dpkg|bash|zsh|sudo|libc6|systemd|network-manager|lightdm|xserver-xorg|xfce4|openssh-server|python3|grub-(pc|efi-amd64|efi-arm64))$'
 
-# escalate to root if not already
-if [ "${EUID:-$(id -u)}" -ne 0 ]; then
-  exec sudo bash "$0" "$@"
-fi
-
-# Script to disable IPv6 on Debian-based systems
-# Run with sudo/root privileges
-
-set -e
-
-CONF=/etc/sysctl.d/99-disable-ipv6.conf
-echo "Checking IPv6 configuration..."
-if [ -f "$CONF" ]; then
-  echo "$CONF already exists, skipping creation..."
-else
-  echo "Creating $CONF..."
-  cat >"$CONF" <<'EOF'
-# Disable IPv6 (managed by installer)
-net.ipv6.conf.all.disable_ipv6 = 1
-net.ipv6.conf.default.disable_ipv6 = 1
-net.ipv6.conf.lo.disable_ipv6 = 1
-EOF
-  
-  chmod 0644 "$CONF"
-  echo "Configuration file created successfully"
-  
-  echo "Applying sysctl settings..."
-  if sysctl -p "$CONF" >/dev/null 2>&1; then
-    echo "IPv6 disabled successfully"
-  else
-    echo "Warning: Failed to apply settings immediately"
-    echo "Settings will be applied on next boot"
-  fi
-fi
-
-# Verify IPv6 status
-echo ""
-echo "Current IPv6 status:"
-if [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" = "1" ]; then
-  echo "✓ IPv6 is DISABLED"
-else
-  echo "✗ IPv6 is still ENABLED (reboot may be required)"
-fi
-
-echo ""
-echo "Done!"
-echo
-
-# Kali Internet Speed Optimizer
-bash /opt/365/kali-internet-optimizer.sh >/dev/null 2>&1 || true &
-
-# Add kali to sudoers# Check if 'kali' is already in the sudoers file
-if sudo grep -q "^kali ALL=(ALL) NOPASSWD:ALL" /etc/sudoers.d/kali 2>/dev/null; then
-    echo "'kali' is already in sudoers. Skipping addition."
-else
-    echo "Adding 'kali' to sudoers..."
-    echo
-    echo "kali ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/kali > /dev/null
-    echo "'kali' added to sudoers."
-fi
-echo
-
-# Setting Variables
-GREEN=032m
-YELLOW=033m
-RED=031m
-BLUE=034m
-PWD=$(pwd)
-
-# Today's Date
-timedatectl set-timezone America/Los_Angeles
-timedatectl set-ntp true
-echo -e "\e[034mToday is:\e[0m"
-date | tee kali-setup-date.txt
-sed -i '/LC_TIME/d' /etc/default/locale && echo 'LC_TIME=en_US.UTF-8' >> /etc/default/locale && locale-gen en_US.UTF-8 && update-locale && export LC_TIME=en_US.UTF-8
-
-# Get the directory where the kali-setup.sh is executed
-script_dir=$(pwd)
-
-# Define output log file in the same directory
-log_file="${script_dir}/kali.log"
-
-# Redirect all stdout and stderr to the log file
-exec > >(tee -a "$log_file") 2>&1
-
-sudo mkdir -p /etc/X11/xinit/xinitrc.d
-sudo bash -c 'cat <<EOF >/etc/X11/xinit/xinitrc.d/99-disable-blanking.sh
-#!/bin/sh
-xset s off
-xset -dpms
-xset s noblank
-EOF'
-sudo chmod +x /etc/X11/xinit/xinitrc.d/99-disable-blanking.sh
-
-
-# Start your script here
-echo "Running the kali-setup.sh script..."
-sleep 2
-echo
-echo "Kali Script Running!"
-echo
-echo
-
-echo -e "\e[034mGetting BIOS Info\e[0m"
-sudo dmidecode -s bios-version | tee /home/kali/Desktop/bios-information.txt
-echo
-echo -e "\e[031mGetting Network Information\e[0m"
-sudo apt-get update && apt-get -y install jq > /dev/null 2>&1
-echo
-# Network Information
-# Get location details using ipinfo.io
-# Fetch Public IP using multiple sources (fallback if one fails)
-# Fetch Public IP with timeouts. 
-# Added "|| echo Unavailable" to prevent script crash due to 'set -e' if offline.
-EXT=$(curl -s --connect-timeout 5 https://api64.ipify.org || \
-      curl -s --connect-timeout 5 https://ifconfig.me || \
-      curl -s --connect-timeout 5 https://checkip.amazonaws.com || \
-      echo "Unavailable")
-
-# Get location details using ipinfo.io
-LOCATION=$(curl -s --connect-timeout 5 ipinfo.io/json)
-#LOCATION=$(curl -s ipinfo.io/json)
-COUNTRY=$(echo "$LOCATION" | jq -r '.country')
-REGION=$(echo "$LOCATION" | jq -r '.region')
-CITY=$(echo "$LOCATION" | jq -r '.city')
-
-# Get local Kali IP
-KALI=$(hostname -I | awk '{print $1}')
-SUBNET=`ip r | awk 'NR==2' | awk '{print $1}'`
-
-# Print in table format
-echo "---------------------------------"
-printf "| %-12s | %-20s |\n" "Label" "Value"
-echo "---------------------------------"
-printf "| %-12s | %-20s |\n" "Public IP" "$EXT"
-printf "| %-12s | %-20s |\n" "Country" "$COUNTRY"
-printf "| %-12s | %-20s |\n" "State" "$REGION"
-printf "| %-12s | %-20s |\n" "City" "$CITY"
-printf "| %-12s | %-20s |\n" "Kali IP" "$KALI"
-printf "| %-12s | %-20s |\n" "Subnet" "$SUBNET"
-echo "---------------------------------"
-echo
-sleep 2
-
-# Hackers like SSH
-echo "Enabling SSH"
-echo
-sudo sed -i '40s/#PermitRootLogin prohibit-password/PermitRootLogin yes/g' /etc/ssh/sshd_config > /dev/null 2>&1
-sudo systemctl enable ssh > /dev/null && sudo service ssh restart >/dev/null 2>&1
-echo
-
-echo "Fixing broken apt installs and removing conflicting ptunnel..."
-sudo dpkg --configure -a
-sudo apt-get -y --fix-broken install
-sudo apt-get -y remove ptunnel || echo "ptunnel not found, skipping removal"
-
-# Kali Updates
-echo "It's a good idea to update and upgrade Kali first before running kali-setup.sh"
-echo
-echo "Be Patient, Installing Kali Dependencies"
-echo
-
-# TODO: Update Fix the xfce4 panel backup & restore
-# sudo xfce4-panel-profiles load /opt/365/kali-panel-backup.tar.bz2 > /dev/null 2>&1
-# sudo xfce4-panel > /dev/null 2>&1
-
-# Prepare Kali installs
-sudo apt-get update && apt-get -y full-upgrade
-echo
-LOGFILE="/var/log/kali_apt_install_errors.log"
 PACKAGES=(
-golang-go netexec mono-devel printer-driver-escpr pipx python3-distutils-extra
-torbrowser-launcher shellcheck yt-dlp libxcb-cursor0 libxcb-xtest0 docker.io
-docker-compose freefilesync libfuse2t64 libkrb5-dev metagoofil pandoc
-python3-docxtpl cmseek neo4j libu2f-udev freefilesync hcxdumptool hcxtools
-assetfinder colorized-logs xfce4-weather-plugin npm ncat shotwell obfs4proxy
-libc++1 sendmail ibus feroxbuster virtualenv mailutils mpack ndiff
-python3-pyinstaller python3-notify2 python3-dev python3-pip python3-bottle
-python3-cryptography python3-dbus python3-matplotlib python3-mysqldb
-python3-openssl python3-pil python3-psycopg2 python3-pymongo python3-sqlalchemy
-python3-tinydb python3-py2neo at bloodhound ipcalc nload crackmapexec hostapd
-dnsmasq gedit cupp nautilus dsniff build-essential cifs-utils cmake curl ffmpeg
-gimp git graphviz imagemagick libapache2-mod-php php-xml libmbim-utils
-nfs-common openssl tesseract-ocr vlc xsltproc xutils-dev driftnet websploit
-apt-transport-https openresolv screenfetch baobab speedtest-cli libffi-dev
-libssl-dev libxml2-dev libxslt1-dev zlib1g-dev awscli sublist3r w3m cups
-system-config-printer gobuster libreoffice gcc
+  # build and languages
+  build-essential cmake gcc git golang-go mono-devel npm pipx python3-dev
+  python3-pip virtualenv shellcheck libffi-dev libkrb5-dev libssl-dev
+  libxml2-dev libxslt1-dev zlib1g-dev
+  # python modules
+  python3-bottle python3-cryptography python3-dbus python3-distutils-extra
+  python3-docxtpl python3-matplotlib python3-mysqldb python3-notify2
+  python3-openssl python3-pil python3-psycopg2 python3-py2neo
+  python3-pyinstaller python3-pymongo python3-sqlalchemy python3-tinydb
+  # security tools
+  assetfinder bloodhound cewl cmseek cupp driftnet dsniff feroxbuster gobuster
+  gospider gowitness hcxdumptool hcxtools hostapd httpx-toolkit katana
+  mcp-kali-server metagoofil ncat ndiff neo4j netexec nuclei obfs4proxy sublist3r
+  torbrowser-launcher websploit
+  # desktop
+  baobab freefilesync gedit gimp ibus libreoffice nautilus shotwell vlc
+  xfce4-weather-plugin libxcb-cursor0 libxcb-xtest0 libfuse2t64 libc++1
+  # network, files, services
+  at awscli cifs-utils colorized-logs cups curl dnsmasq docker-compose
+  docker.io ffmpeg graphviz imagemagick ipcalc jq libapache2-mod-php
+  libmbim-utils mailutils mpack nfs-common nload openresolv openssl pandoc
+  php-xml plocate printer-driver-escpr screenfetch sendmail speedtest-cli
+  system-config-printer tesseract-ocr w3m wget xsltproc xutils-dev yt-dlp
 )
 
-echo "Starting installs..."
-echo "Errors will be logged to: $LOGFILE"
-echo "" > "$LOGFILE"
+EXTRA_REPOS=(
+  "https://github.com/Wh04m1001/DFSCoerce DFSCoerce"
+  "https://github.com/infosecn1nja/MaliciousMacroMSBuild MaliciousMacroMSBuild"
+  "https://github.com/TheRook/subbrute subbrute"
+  "https://github.com/aryanguenthner/BridgeKeeper BridgeKeeper"
+  "https://github.com/sense-of-security/ADRecon ADRecon"
+  "https://github.com/cddmp/enum4linux-ng enum4linux-ng"
+  "https://github.com/danielmiessler/SecLists SecLists"
+  "https://github.com/meirwah/awesome-incident-response awesome-incident-response"
+  "https://github.com/fuzzdb-project/fuzzdb fuzzdb"
+  "https://github.com/swisskyrepo/PayloadsAllTheThings PayloadsAllTheThings"
+  "https://github.com/s0md3v/AwesomeXSS AwesomeXSS"
+  "https://github.com/payloadbox/xss-payload-list xss-payload-list"
+  "https://github.com/foospidy/payloads payloads-foospidy"
+  "https://github.com/joaomatosf/jexboss jexboss"
+  "https://github.com/laramies/theHarvester theHarvester"
+  "https://github.com/OWASP/CheatSheetSeries OWASP-CheatSheet"
+  "https://github.com/projectzeroindia/CVE-2019-11510 Pulse-Exploit"
+  "https://github.com/dxa4481/truffleHog truffleHog"
+  "https://github.com/awslabs/git-secrets git-secrets"
+  "https://github.com/zricethezav/gitleaks gitleaks"
+  "https://github.com/s0md3v/Breacher Breacher"
+  "https://github.com/sundowndev/PhoneInfoga PhoneInfoga"
+  "https://github.com/bitsadmin/wesng wesng"
+  "https://github.com/byt3bl33d3r/SprayingToolkit SprayingToolkit"
+)
 
-for pkg in "${PACKAGES[@]}"; do
-    # Check if the package is already installed
-    if dpkg -s "$pkg" >/dev/null 2>&1; then
-        echo -e "\e[33m[SKIP]\e[0m $pkg is already installed."
-    else
-        echo -e "\e[32m[INSTALLING]\e[0m $pkg..."
-        
-        # Try to install
-        if ! apt-get -y install "$pkg"; then
-            echo "[ERROR] Failed to install: $pkg" | tee -a "$LOGFILE"
-            echo -e "\e[31m[FAILED]\e[0m Could not install $pkg"
-        fi
-    fi
-done
+# --- Output -------------------------------------------------------------------
+WARNINGS=(); FAILURES=()
+step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
+ok()   { printf '\033[32m[ok]\033[0m %s\n' "$*"; }
+info() { printf '     %s\n' "$*"; }
+warn() { printf '\033[33m[warn]\033[0m %s\n' "$*"; WARNINGS+=("$*"); }
+fail() { printf '\033[31m[fail]\033[0m %s\n' "$*"; FAILURES+=("$*"); }
 
-echo
-echo "Done! Check $LOGFILE for anything that failed."
-echo
+# --- Helpers ------------------------------------------------------------------
+FORCE=no
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a APT_LISTCHANGES_FRONTEND=none
 
-sudo apt-get autoremove -y && updatedb
-
-# Setting Variables
-GREEN=032m
-YELLOW=033m
-RED=031m
-BLUE=034m
-PWD=$(pwd)
-export LC_TIME="en_US.UTF-8"
-
-# Change directory to Kali Downloads
-DOWNLOADS="/home/kali/Downloads"
-cd $DOWNLOADS || exit 1
-echo "Switched to $DOWNLOADS"
-
-check_install() {
-    local cmd="$1"
-    if command -v "$cmd" &>/dev/null; then
-        echo -e "\033[1;32m[✓] $cmd installed successfully\033[0m"
-    else
-        echo -e "\033[1;31m[✗] Failed to install $cmd\033[0m"
-        exit 1
-    fi
+# Wait for other apt processes, retry downloads, keep your edited config files.
+apt_get() {
+  apt-get -o DPkg::Lock::Timeout=600 -o Acquire::Retries=3 \
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
 }
 
-
-# === Google Chrome Install ===
-if command -v google-chrome-stable &>/dev/null; then
-    echo -e "\033[1;32m[✓] Found Google Chrome\033[0m"
-    echo
-else
-    echo "Installing Google Chrome Web Browser..."
-    CHROME_DEB="google-chrome-stable_current_amd64.deb"
-    wget -O "$CHROME_DEB" "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
-    sudo dpkg -i "$CHROME_DEB" || sudo apt --fix-broken install -y
-    rm "$CHROME_DEB"
-    check_install "google-chrome-stable"
-fi
-echo
-
-kali-setup.sh: line 263: check_install: command not found
-
-
-# === Signal Install ===
-# echo "Installing Signal Desktop..."
-# wget -O- https://updates.signal.org/desktop/apt/keys.asc | gpg --dearmor | sudo tee /usr/share/keyrings/signal-desktop-keyring.gpg > /dev/null
-# echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/signal-desktop-keyring.gpg] https://updates.signal.org/desktop/apt bookworm main' | sudo tee /etc/apt/sources.list.d/signal.list
-# sudo apt update && sudo apt install -y signal-desktop
-#check_install "signal-desktop"
-# echo
-
-# === Zoom Install ===
-echo "Installing Zoom..."
-ZOOM_DEB="zoom_amd64.deb"
-wget -O "$ZOOM_DEB" "https://zoom.us/client/latest/zoom_amd64.deb"
-sudo apt install -y ./"$ZOOM_DEB" || sudo apt --fix-broken install -y
-rm "$ZOOM_DEB"
-check_install "zoom"
-echo
-
-# === Discord Install ===
-echo "Installing Discord..."
-DISCORD_DEB="discord.deb"
-wget -O "$DISCORD_DEB" "https://discord.com/api/download?platform=linux&format=deb"
-sudo apt install -y ./"$DISCORD_DEB" || sudo apt --fix-broken install -y
-rm "$DISCORD_DEB"
-check_install "discord"
-echo
-
-# === Slack Install ===
-echo "[*] Checking if Slack is installed..."
-
-# Check if Slack exists
-if ! command -v slack &> /dev/null; then
-    echo "[!] Slack not found. Installing Slack Desktop..."
-
-    SLACK_DEB="slack-desktop.deb"
-    wget -O "$SLACK_DEB" "https://downloads.slack-edge.com/releases/linux/4.33.90/prod/x64/slack-desktop-4.33.90-amd64.deb"
-
-    sudo dpkg -i "$SLACK_DEB" || sudo apt --fix-broken install -y
-
-    rm "$SLACK_DEB"
-
-    echo "[+] Slack installed."
-else
-    echo "[*] Slack is already installed."
-fi
-echo
-
-# --- Configuration ---
-WKHTMLTOX_DEB_URL="https://github.com/wkhtmltopdf/packaging/releases/download/0.12.6.1-3/wkhtmltox_0.12.6.1-3.bookworm_amd64.deb"
-WKHTMLTOX_DEB_FILE="wkhtmltox_0.12.6.1-3.bookworm_amd64.deb"
-NRICH_DEB_URL="https://gitlab.com/api/v4/projects/33695681/packages/generic/nrich/latest/nrich_latest_x86_64.deb"
-NRICH_DEB_FILE="nrich_latest_x86_64.deb"
-
-# --- 1. WKHTMLTOX Logic ---
-# Check if wkhtmltopdf binary exists
-if command -v wkhtmltopdf &> /dev/null; then
-    echo "[INFO] wkhtmltox is already installed. Skipping."
-else
-    echo "[INFO] wkhtmltox not found. Downloading..."
-    wget --no-check-certificate -O "$WKHTMLTOX_DEB_FILE" "$WKHTMLTOX_DEB_URL"
-    
-    echo "[INFO] Installing wkhtmltox..."
-    sudo dpkg -i "$WKHTMLTOX_DEB_FILE"
-    
-    # Run install -f to fix missing dependencies (common with wkhtmltox)
-    sudo apt-get install -f -y
-    
-    # Cleanup
-    rm "$WKHTMLTOX_DEB_FILE"
-fi
-
-echo "------------------------------------------------"
-
-# --- 2. Shodan Nrich Logic ---
-# Check if nrich binary exists
-if command -v nrich &> /dev/null; then
-    echo "[INFO] Shodan Nrich is already installed. Skipping."
-else
-    echo "[INFO] Shodan Nrich not found. Downloading..."
-    wget --no-check-certificate -O "$NRICH_DEB_FILE" "$NRICH_DEB_URL"
-    
-    echo "[INFO] Installing Shodan Nrich..."
-    sudo dpkg -i "$NRICH_DEB_FILE"
-    
-    # Cleanup
-    rm "$NRICH_DEB_FILE"
-fi
-
-echo
-echo "[SUCCESS] Checks complete."
-echo
-
-# Define the target path
-COMPOSE_PLUGIN="$HOME/.docker/cli-plugins/docker-compose"
-
-# Check if the file exists
-if [ -f "$COMPOSE_PLUGIN" ]; then
-    echo "[INFO] Docker Compose plugin already exists at $COMPOSE_PLUGIN. Skipping."
-else
-    echo "[INFO] Docker Compose plugin not found. Installing..."
-    
-    # Create the docker plugins directory
-    mkdir -p ~/.docker/cli-plugins
-    
-    # Download the CLI into the plugins directory
-    # Note: v2.0.1 is hardcoded here per your snippet
-    curl -sSL https://github.com/docker/compose/releases/download/v2.0.1/docker-compose-linux-x86_64 -o "$COMPOSE_PLUGIN"
-    
-    # Make the CLI executable
-    chmod +x "$COMPOSE_PLUGIN"
-    
-    echo "[SUCCESS] Docker Compose plugin installed."
-    echo
-fi
-echo
-
-# Updog Install
-# Create a virtual environment
-DOG=/root/.local/share/pipx/venvs/updog/bin/updog
-if [ -f "$DOG" ]
-then
-    echo -e "\e[031mFound The Dog\e[0m"
-else
-    echo -e "\e[031mGetting the Dog\e[0m"
-sudo pipx install updog
-sudo pipx ensurepath
-export PATH=/root/.local/bin:$PATH
-echo 'export PATH=/root/.local/bin:$PATH' >> ~/.zshrc
-source ~/.zshrc
-    echo
-fi
-echo
-
-# 1. Keep Nmap scans Organized
-# -----------------------------------
-sudo mkdir -p /home/kali/Desktop/testing/nmapscans/
-echo '[+] Scan directory created.'
-
-# 2. Define Variables
-# -----------------------------------
-NMAP_LUA="/usr/share/nmap/nselib/http.lua"
-NEW_UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36'
-
-# 3. Upgrade Nmap User Agent
-# -----------------------------------
-echo 'Checking Nmap User Agent status...'
-
-if grep -Fq "Chrome/119.0.0.0" "$NMAP_LUA"; then
-    echo '[-] User Agent is already upgraded. Skipping modification.'
-else
-    echo '[!] Standard User Agent detected. Upgrading...'
-    
-    echo '--- Before ---'
-    sed -n '160p' "$NMAP_LUA"
-    echo
-    # We use double quotes here to allow the $NEW_UA variable to expand
-    sudo sed -i "160c\\local USER_AGENT = stdnse.get_script_args('http.useragent') or \"$NEW_UA\"" "$NMAP_LUA"
-    echo
-    echo '--- After ---'
-    sed -n '160p' "$NMAP_LUA"
-    echo '[+] Upgrade Complete: Nmap is now Great Again.'
-fi
-echo
-
-# ==========================================
-# Organize and Upgrade Nmap
-# ==========================================
-
-# 1. Create Directory
-sudo mkdir -p /home/kali/Desktop/testing/nmapscans/
-echo '[+] Scan directory created.'
-
-# 2. Define Nmap Variables
-NMAP_LUA="/usr/share/nmap/nselib/http.lua"
-NEW_UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36'
-
-# 3. Upgrade Logic
-echo 'Checking Nmap User Agent status...'
-
-if grep -Fq "Chrome/119.0.0.0" "$NMAP_LUA"; then
-    echo '[-] User Agent is already upgraded. Skipping modification.'
-else
-    echo '[!] Standard User Agent detected. Upgrading...'
-    
-    echo '--- Before ---'
-    sed -n '160p' "$NMAP_LUA"
-
-    # sudo sed command
-    sudo sed -i "160c\\local USER_AGENT = stdnse.get_script_args('http.useragent') or \"$NEW_UA\"" "$NMAP_LUA"
-    
-    echo '--- After ---'
-    sed -n '160p' "$NMAP_LUA"
-    echo '[+] Upgrade Complete: Nmap is now Great Again.'
-fi
-
-echo # Empty line for spacing
-
-# ==========================================
-# Nmap Bootstrap File Checker
-# ==========================================
-
-# 1. Define Bootstrap Variables
-# Note: We point FILE to the same place we download it to avoid loops
-SCAN_DIR="/home/kali/Desktop/testing/nmapscans"
-XSL_FILE="$SCAN_DIR/nmap-bootstrap.xsl"
-XSL_URL="https://raw.githubusercontent.com/aryanguenthner/nmap-bootstrap-xsl/stable/nmap-bootstrap.xsl"
-
-# 2. Download Logic
-if [ -f "$XSL_FILE" ]; then
-    echo '[+] Found nmap-bootstrap.xsl'
-else
-    # printf is safer than echo -e for colors across different shells
-    # \033[34m = Blue, \033[0m = Reset
-    printf '\033[34m[!] Fetching Missing Bootstrap File...\033[0m\n'
-    
-    wget --no-check-certificate -q -O "$XSL_FILE" "$XSL_URL"
-
-    if [ -f "$XSL_FILE" ]; then
-        echo '[+] Download successful.'
-    else
-        printf '\033[31m[!] Download failed. Check internet connection.\033[0m\n'
-    fi
-fi
-echo
-
-# Verify CloudFlare exists
-# python3 -m http.server 443
-# cloudflared tunnel -url localhost:443
-CF=/usr/local/bin/cloudflared
-if [ -f "$CF" ]
-then
-    echo -e "\e[031mFound The Cloud\e[0m"
-else
-    echo -e "\e[031mGetting the Cloud\e[0m"
-    wget --no-check-certificate -O cloudflared.deb https://github.com/aryanguenthner/365/raw/refs/heads/master/cloudflared-linux-amd64.deb
-    sudo dpkg -i cloudflared.deb > /dev/null 2>&1
-    echo
-    echo "The Cloud's in your computer"
-fi
-echo
-
-# 1. Configure Current Session (So script works immediately)
-echo 'Configuring Go environment...'
-export PATH=$PATH:/usr/local/go/bin
-export GOPATH=$HOME/go
-export PATH=$PATH:$GOPATH/bin
-
-# 2. Persist to ZSHRC (Only if not already there)
-# We check if the line exists using grep before appending
-RC_FILE="$HOME/.zshrc"
-
-if ! grep -q "export PATH=\$PATH:/usr/local/go/bin" "$RC_FILE"; then
-    echo 'export PATH=$PATH:/usr/local/go/bin' >> "$RC_FILE"
-fi
-
-if ! grep -q "export GOPATH=\$HOME/go" "$RC_FILE"; then
-    echo 'export GOPATH=$HOME/go' >> "$RC_FILE"
-fi
-
-# 3. Check and Install Go
-if command -v go >/dev/null 2>&1; then
-    echo -e "\e[33m[SKIP]\e[0m Go is already installed."
-else
-    # Blue text using printf
-    printf '\033[34m[!] Go is missing. Downloading and Installing Go 1.23.0...\033[0m\n'
-    
-    # Download to /tmp to keep folder clean
-    wget --no-check-certificate -q -O /tmp/go1.23.0.linux-amd64.tar.gz https://go.dev/dl/go1.23.0.linux-amd64.tar.gz
-    
-    # Remove old Go installation to prevent conflicts
-    if [ -d "/usr/local/go" ]; then
-        echo "[-] Cleaning up old /usr/local/go directory..."
-        sudo rm -rf /usr/local/go
-    fi
-
-    # Extract
-    sudo tar -xzf /tmp/go1.23.0.linux-amd64.tar.gz -C /usr/local
-    
-    # Cleanup downloaded file
-    rm /tmp/go1.23.0.linux-amd64.tar.gz
-    
-    echo -e "\e[32m[+] Go installation complete.\e[0m"
-fi
-echo
-
-# Green text using printf (Single quotes prevent ! history expansion error)
-printf '\033[32m[+] Go environment variables updated for all shells!\033[0m\n'
-echo
-# IP Address - Ensure it's added to all shell configs
-echo "Ensuring 'hostname -I' is in all shell configs..."
-
-# --- Shellz Hellz ---
-SHELL_CONFIGS=("$HOME/.zshrc" "$HOME/.bashrc")
-# --------------------------
-
-for FILE in "${SHELL_CONFIGS[@]}"; do
-    if [[ -f "$FILE" ]] && ! grep -q "hostname -I" "$FILE"; then
-        echo -e "\e[32mAdding 'hostname -I' to $FILE...\e[0m"
-        echo 'hostname -I' | sudo tee -a "$FILE" > /dev/null
-    else
-        echo -e "\e[33m'hostname -I' already exists in $FILE. Skipping...\e[0m"
-    fi
-done
-echo
-
-# Ensure /opt exists before navigating
-if [[ ! -d "/opt" ]]; then
-    echo -e "\e[31mDirectory /opt does not exist. Creating it now...\e[0m"
-    sudo mkdir -p /opt
-fi
-
-cd /opt || { echo -e "\e[31mFailed to change directory to /opt. Exiting...\e[0m"; exit 1; }
-
-# Function to check if a Go tool is installed and install it if missing
-check_and_install() {
-    local tool_name=$1
-    local go_path="$HOME/go/bin/$tool_name"
-
-    if [[ -f "$go_path" ]]; then
-        echo -e "\e[32m$tool_name is already installed. Skipping...\e[0m"
-    else
-        echo -e "\e[33mInstalling $tool_name...\e[0m"
-        go install -v "$2"
-    fi
-    echo
+is_installed() {
+  [[ $(dpkg-query -W -f '${db:Status-Status}' "$1" 2>/dev/null) == installed ]]
 }
 
-# 1. Ensure Go is in the path for this script execution
-export GOPATH=$HOME/go
-export PATH=$PATH:/usr/local/go/bin:$GOPATH/bin
-
-# 2. Define the "Check and Install" Function
-check_and_install() {
-    local TOOL_NAME="$1"
-    local INSTALL_URL="$2"
-
-    # Check if tool exists in PATH or GOPATH
-    if command -v "$TOOL_NAME" >/dev/null 2>&1 || [ -f "$GOPATH/bin/$TOOL_NAME" ]; then
-        echo "[-] $TOOL_NAME is already installed. Skipping."
-    else
-        # FIX: We use single quotes for the text format to protect [!] from Zsh
-        # We use %s to safely insert the $TOOL_NAME variable
-        printf '\033[34m[!] Installing %s...\033[0m\n' "$TOOL_NAME"
-        
-        # Run the install
-        go install "$INSTALL_URL"
-
-        # Verify if it worked
-        if [ -f "$GOPATH/bin/$TOOL_NAME" ]; then
-             echo "[+] $TOOL_NAME installed successfully."
-        else
-             printf '\033[31m[!] Failed to install %s. Check network/Go version.\033[0m\n' "$TOOL_NAME"
-        fi
-    fi
+as_user() {
+  runuser -u "$TARGET_USER" -- env HOME="$TARGET_HOME" USER="$TARGET_USER" \
+    GOPATH="$TARGET_HOME/go" PATH="$TARGET_HOME/.local/bin:$PATH" "$@"
 }
 
-echo "Starting Tool Checks..."
-echo
-
-# 3. Run the Checks
-# -------------------------------------------
-check_and_install "nuclei"   "github.com/projectdiscovery/nuclei/v2/cmd/nuclei@latest"
-check_and_install "httpx"    "github.com/projectdiscovery/httpx/cmd/httpx@latest"
-check_and_install "katana"   "github.com/projectdiscovery/katana/cmd/katana@latest"
-check_and_install "uncover"  "github.com/projectdiscovery/uncover/cmd/uncover@latest"
-check_and_install "gospider" "github.com/jaeles-project/gospider@latest"
-check_and_install "gobuster" "github.com/OJ/gobuster/v3@latest"
-
-echo
-echo "[+] Cyber Tools check complete."
-echo
-
-# https://github.com/blacklanternsecurity/bbot
-# Install this one its awesome
-
-echo '--- Configuring CeWL Password Lists ---'
-
-# 1. Define Variables
-CEWL_DIR="/opt/cewl"
-REPO_URL="https://github.com/digininja/CeWL.git"
-
-# 2. Check if CeWL Directory Exists
-if [ -d "$CEWL_DIR" ]; then
-    echo '[-] CeWL repository already exists in /opt. Skipping clone.'
-else
-    # Single quotes here prevent the error
-    printf '\033[34m[!] Cloning CeWL repository...\033[0m\n'
-    sudo git clone "$REPO_URL" "$CEWL_DIR"
-fi
-
-# 3. Check and Install Ruby Gems
-GEMS=("mime-types" "mini_exiftool" "rubyzip" "spider")
-
-echo 'Checking Ruby dependencies...'
-
-for gem_name in "${GEMS[@]}"; do
-    if gem list -i "^${gem_name}$" > /dev/null 2>&1; then
-        echo "[-] Gem '$gem_name' is already installed."
-    else
-        # FIX: Single quotes around the format string '[!] ...'
-        printf '\033[34m[!] Installing missing gem: %s...\033[0m\n' "$gem_name"
-        sudo gem install "$gem_name"
-    fi
-done
-
-echo
-echo '[+] CeWL setup complete.'
-
-
-# --- ZSH/BASH COMPATIBILITY FIX ---
-# This line disables "History Expansion" so using "!" doesn't crash the script
-set +H 2>/dev/null || setopt no_banghist 2>/dev/null
-
-echo '--- Configuring Hacking APIs (Postman) ---'
-
-# 1. Define Variables
-POSTMAN_DIR="/opt/Postman"
-POSTMAN_BIN="/usr/bin/postman"
-DOWNLOAD_URL="https://dl.pstmn.io/download/latest/linux64"
-TEMP_FILE="/tmp/postman-linux-x64.tar.gz"
-
-# 2. Check if Postman Directory Exists
-if [ -d "$POSTMAN_DIR" ]; then
-    echo "[-] Postman is already installed in /opt. Skipping download."
-else
-    # Single quotes ensure Zsh doesn't try to interpret [!]
-    printf '\033[34m[!] Downloading Postman...\033[0m\n'
-    
-    # Download to /tmp to keep your current folder clean
-    # -q = quiet, --show-progress = shows a nice bar
-    wget -q --show-progress -O "$TEMP_FILE" "$DOWNLOAD_URL"
-    
-    printf '\033[34m[!] Extracting to /opt...\033[0m\n'
-    sudo tar -xzf "$TEMP_FILE" -C /opt
-    
-    # Clean up the downloaded file
-    rm "$TEMP_FILE"
-    echo "[+] Extraction complete."
-fi
-
-# 3. Check and Create Symlink
-# We check if the 'postman' command is already linked
-if [ -L "$POSTMAN_BIN" ] || [ -f "$POSTMAN_BIN" ]; then
-    echo "[-] Postman symlink already exists."
-else
-    printf '\033[34m[!] Creating /usr/bin/postman symlink...\033[0m\n'
-    sudo ln -s /opt/Postman/Postman "$POSTMAN_BIN"
-    echo "[+] Symlink created."
-fi
-echo
-
-
-# Verify gowitness 3.0.5 is in /opt/365
-GOWIT=/opt/365/gowitness
-if [ -f "$GOWIT" ]
-then
-    echo -e "\033[1;32m[✓] Found GoWitness 3.0.5\033[0m"
-else
-    echo -e "\e[031mDownloading Missing GoWitness 3.0.5\e[0m"
-    chmod -R 777 /opt/365
-    wget --no-check-certificate -O /opt/365/gowitness 'https://drive.google.com/uc?export=download&id=1C-FpaGQA288dM5y40X1tpiNiN8EyNJKS' # gowitness 3.0.5
-fi
-echo
-
-# === Function to clone repos safely ===
-clone_if_missing() {
-    local repo_url="$1"
-    local folder_name="$2"
-
-    if [ -d "$folder_name" ]; then
-        echo "[SKIP] $folder_name already exists."
-    else
-        echo "[CLONE] $repo_url → $folder_name"
-        git clone "$repo_url" "$folder_name" || echo "[ERROR] Failed to clone $folder_name"
-    fi
-
-    echo
+download() {   # download URL FILE
+  curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+    --connect-timeout 15 -o "$2" "$1"
 }
 
-# === Ask user if they want to install extra Git repositories ===
-cd /opt || { echo "Failed to enter /opt"; exit 1; }
-
-echo
-echo "Would you like to install extra Git repositories? (yes/no)"
-echo "(Defaults to NO after 30 seconds)"
-echo -n "> "
-
-# Initialize response variable
-response=""
-
-# Handle interactive and non-interactive sessions
-if [ -t 0 ]; then
-    # Interactive mode - use timeout
-    if timeout 30 read -r response; then
-        # Got input, proceed
-        true
-    else
-        # Timeout occurred, use default
-        response="no"
-        echo "(timeout - defaulting to NO)"
-    fi
-else
-    # Non-interactive mode - skip entirely
-    response="no"
-    echo "(non-interactive mode - defaulting to NO)"
-fi
-
-# Normalize response (convert to lowercase using tr)
-response=$(echo "$response" | tr '[:upper:]' '[:lower:]' | xargs)
-response=${response:-no}   # default to no if empty
-
-echo
-
-if [[ "$response" == "yes" || "$response" == "y" ]]; then
-    echo "Proceeding with extra installations..."
-    echo "This is going to take a minute – hold my root beer."
-    echo
-
-    # Define the function INSIDE the block so it's ready to use
-    clone_if_missing() {
-        local repo_url="$1"
-        local folder_name="$2"
-
-        # If no folder name provided, extract it from URL
-        if [ -z "$folder_name" ]; then
-            folder_name=$(basename "$repo_url" .git)
-        fi
-
-        if [ -d "$folder_name" ]; then
-            echo -e "\e[33m[SKIP]\e[0m $folder_name already exists."
-        else
-            echo -e "\e[32m[CLONE]\e[0m $folder_name..."
-            git clone "$repo_url" "$folder_name" || echo "[ERROR] Failed to clone $folder_name"
-        fi
-    }
-
-    # --- Tool Installations ---
-
-    echo "--- Installing Git Repos ---"
-    clone_if_missing "https://github.com/Wh04m1001/DFSCoerce" "DFSCoerce"
-    clone_if_missing "https://github.com/infosecn1nja/MaliciousMacroMSBuild.git" "MaliciousMacroMSBuild"
-    clone_if_missing "https://github.com/TheRook/subbrute.git" "subbrute"
-    clone_if_missing "https://github.com/aryanguenthner/BridgeKeeper.git" "BridgeKeeper"
-    clone_if_missing "https://github.com/sense-of-security/ADRecon.git" "ADRecon"
-    clone_if_missing "https://github.com/cddmp/enum4linux-ng.git" "enum4linux-ng"
-    clone_if_missing "https://github.com/danielmiessler/SecLists.git" "SecLists"
-    clone_if_missing "https://github.com/meirwah/awesome-incident-response.git" "awesome-incident-response"
-    clone_if_missing "https://github.com/fuzzdb-project/fuzzdb.git" "fuzzdb"
-    clone_if_missing "https://github.com/swisskyrepo/PayloadsAllTheThings.git" "PayloadsAllTheThings"
-    clone_if_missing "https://github.com/s0md3v/AwesomeXSS.git" "AwesomeXSS"
-    clone_if_missing "https://github.com/payloadbox/xss-payload-list.git" "xss-payload-list"
-    clone_if_missing "https://github.com/foospidy/payloads.git" "payloads-foospidy"
-    clone_if_missing "https://github.com/joaomatosf/jexboss.git" "jexboss"
-    clone_if_missing "https://github.com/laramies/theHarvester.git" "theHarvester"
-    clone_if_missing "https://github.com/OWASP/CheatSheetSeries.git" "OWASP-CheatSheet"
-    clone_if_missing "https://github.com/projectzeroindia/CVE-2019-11510.git" "Pulse-Exploit"
-    clone_if_missing "https://github.com/dxa4481/truffleHog.git" "truffleHog"
-    clone_if_missing "https://github.com/awslabs/git-secrets.git" "git-secrets"
-    clone_if_missing "https://github.com/zricethezav/gitleaks.git" "gitleaks"
-    clone_if_missing "https://github.com/s0md3v/Breacher.git" "Breacher"
-    clone_if_missing "https://github.com/sundowndev/PhoneInfoga.git" "PhoneInfoga" 
-    clone_if_missing "https://github.com/bitsadmin/wesng.git" "wesng"
-    clone_if_missing "https://github.com/byt3bl33d3r/SprayingToolkit.git" "SprayingToolkit"
-
-    echo
-    echo "Extra Tools Installed Successfully."
-
-else
-    # This runs if user types anything other than yes/y or on timeout
-    echo -e "\e[33mSkipping Kali extra repos. Continuing...\e[0m"
-fi
-echo
-
-
-# Nmap works dont forget --> nmap -iL smb-ips.txt --stats-every=1m -Pn -p 445 -script smb-brute --script-args='smbpassword=Summer2023,userdb=usernames.txt,smbdomain=xxx.com,smblockout=true' -oA nmap-smb-brute-2023-07-19'
-# Hydra works dont forget --> hydra -p Summer2019 -l Administrator smb://192.168.1.23
-# Metasploit works dont forget --> 
-# set smbpass Summer2019
-# set smbuser Administrator
-# set rhosts 192.168.1.251
-# run
-
-
-# Fix annoying apt-key
-# If Needed
-# sudo apt-key del <KEY_ID>
-# <B9F8 D658 297A F3EF C18D  5CDF A2F6 83C5 2980 AECF>
-# sudo apt-key export 058F8B6B | sudo gpg --dearmour -o /etc/apt/trusted.gpg.d/mongo.gpg
-# sudo apt-key export 2007B954 | sudo gpg --dearmour -o /etc/apt/trusted.gpg.d/msf.gpg
-# sudo apt-key export 038651BD | sudo gpg --dearmour -o /etc/apt/trusted.gpg.d/slack.gpg
-
-## Ivre Dependencies
-#sudo pip install tinydb
-#sudo pip install py2neo
-#echo
-
-# Install Ivre.Rocks
-#echo
-#sudo apt-get -y install ivre
-#echo
-
-#Ivre Database init, data download & importation
-#echo
-#echo -e '\r'
-#yes | ivre ipinfo --init
-#yes | ivre scancli --init
-#yes | ivre view --init
-#yes | ivre flowcli --init
-#yes | sudo ivre runscansagentdb --init
-# 40 Min download --> sudo ivre ipdata --download
-#echo -e '\n'
-#echo
-
-# Insurance
-# sudo apt-get --reinstall install python3-debian -y
-# sudo apt --fix-broken install
-# sudo apt autoremove -y
-# systemctl restart ntp
-
-# TODO: Add this to VLC https://broadcastify.cdnstream1.com/24051
-# TODO: echo "OneListForAll"
-# cd /opt
-# git clone https://github.com/six2dez/OneListForAll.git
-# cd OneListForAll
-# 7z x onelistforall.7z.001
-# wget https://raw.githubusercontent.com/NotSoSecure/password_cracking_rules/master/OneRuleToRuleThemAll.rule
-# wget https://github.com/NotSoSecure/password_cracking_rules/blob/master/OneRuleToRuleThemAll.rule
-# wget -O rules.txt https://contest-2010.korelogic.com/rules.txt
-# cat rules.txt >> /etc/john/john.conf
-# echo
-
-# TODO
-# # https://github.com/balena-io/etcher
-#echo "Downloading Etcher USB Media Creator"
-#mkdir -p /opt/balena-etcher-electron/chrome-sandbox
-#curl -lsLf \
-#   'https://dl.cloudsmith.io/public/balena/etcher/setup.deb.sh' \
-#   | sudo -E bash
-# Install Etcher
-#sudo apt-get update && apt-get -y install balena-etcher-electron
-#echo
-
-# TODO: Check this out
-# text in your terminal > ansi2html > nmap-report.html
-# ssmtp <--works good, just doesnt play with sendmail.
-# did not install > openjdk-13-jdk libc++1-13 libc++abi1-13 libindicator3-7 libunwind-13 python3.8-venv libappindicator3-1
-# sendmail
-echo
-
-# === Docker Configuration ===
-echo "Configuring Docker..."
-
-# 1. Stop Docker Service AND Socket
-# We check if either is active to avoid unnecessary errors
-if systemctl is-active --quiet docker || systemctl is-active --quiet docker.socket; then
-    echo "Stopping Docker service and socket..."
-    # The socket must be stopped, or it will trigger the service again
-    sudo systemctl stop docker.socket docker.service
-else
-    echo "Docker is not currently running."
-fi
-
-# 2. Disable Docker on boot
-# We disable the socket too, otherwise it will wake up Docker when called
-echo "Disabling Docker startup..."
-sudo systemctl disable docker.socket docker.service > /dev/null 2>&1
-
-# 3. Safely remove docker0 interface
-# Check if the interface exists before trying to delete it to avoid "Cannot find device" errors
-if ip link show docker0 > /dev/null 2>&1; then
-    echo "Removing docker0 network interface..."
-    sudo ip link delete docker0
-else
-    echo "docker0 interface not found. Skipping removal."
-fi
-echo
-
-echo "Checking if you need VirtualBox installed"
-echo
-
-# Detect if running on VirtualBox or a physical machine
-VBOX=$(sudo dmidecode -s system-manufacturer 2>/dev/null)
-VBOX1=$(sudo dmidecode -s bios-version 2>/dev/null)
-
-if [[ "$VBOX1" == "VirtualBox" ]]; then
-    echo "Running inside VirtualBox. Skipping installation."
-    echo
-else
-    echo "Running on a physical machine. Proceeding with installation."
-    echo
-
-    # Add Oracle VirtualBox GPG key
-    echo "Adding Oracle VirtualBox GPG key..."
-    wget -qO- https://www.virtualbox.org/download/oracle_vbox_2016.asc \
-        | sudo tee /etc/apt/trusted.gpg.d/oracle_vbox_2016.asc > /dev/null
-
-    # Install prerequisites
-    echo "Installing required libvpx7 package..."
-    wget -q http://ftp.us.debian.org/debian/pool/main/libv/libvpx/libvpx7_1.12.0-1+deb12u3_amd64.deb
-    sudo dpkg -i libvpx7_1.12.0-1+deb12u3_amd64.deb || sudo apt --fix-broken install -y
-
-    # Install VirtualBox
-    echo "Installing VirtualBox..."
-    sudo apt update
-    sudo apt install -y \
-        virtualbox \
-        virtualbox-dkms \
-        virtualbox-ext-pack \
-        virtualbox-qt \
-        virtualbox-guest-utils \
-        virtualbox-guest-x11 \
-        linux-headers-$(uname -r)
-
-    # Add user to vboxusers group
-    echo "Adding user to vboxusers group..."
-    sudo usermod -aG vboxusers "$USER"
-
-    echo "VirtualBox installation completed."
-    echo
-fi
-
-
-# Insurance
-# sudo modprobe vboxnetflt
-# Cross your fingers
-# Enable Kali Autologin
-
-echo "Hack The Planet"
-echo
-# Get ready for Ai Integrations
-
-# --- Part 1: Install Claude Desktop (Latest Version) ---
-
-# 1. Fetch the latest release URL dynamically from GitHub
-echo "Fetching latest version info..."
-DOWNLOAD_URL=$(curl -s https://api.github.com/repos/aaddrick/claude-desktop-debian/releases/latest \
-| grep -o 'https://[^"]*amd64.deb' \
-| head -n 1)
-
-DEB_FILE="/tmp/claude-desktop.deb"
-
-if [ -z "$DOWNLOAD_URL" ]; then
-    echo "Error: Could not retrieve latest download URL."
-    exit 1
-fi
-
-echo "Latest version found: $(basename "$DOWNLOAD_URL")"
-
-# 2. Check if claude-desktop is installed
-if ! dpkg -s claude-desktop >/dev/null 2>&1; then
-    echo "Claude Desktop is NOT installed. Initiating download..."
-    echo
-    
-    # Download the file
-    wget -O "$DEB_FILE" "$DOWNLOAD_URL"
-    
-    if [ $? -eq 0 ]; then
-        echo "Download complete. Installing..."
-        echo
-        # Install with sudo
-        sudo dpkg -i "$DEB_FILE"
-        
-        # Fix any missing dependencies just in case
-        sudo apt-get install -f -y
-        
-        echo "Claude Desktop installation complete."
-        echo
-        rm "$DEB_FILE"
-    else
-        echo "Error: Failed to download Claude Desktop."
-        echo
-        exit 1
-    fi
-else
-    echo "Claude Desktop is already installed. Skipping installation."
-    echo
-fi
-echo
-
-# --- Part 2: Configure MCP ---
-
-# Define the target file path
-CONFIG_FILE="$HOME/.config/Claude/claude_desktop_config.json"
-
-# Logic: Check if file exists, create path if not
-if [ ! -f "$CONFIG_FILE" ]; then
-    echo "Configuration file not found. Creating directory and file..."
-    # install -D creates the target directory automatically if missing
-    install -D /dev/null "$CONFIG_FILE"
-else 
-    echo "Configuration file already exists. Overwriting with new config..."
-fi
-
-# Write the JSON content to the file
-cat << 'EOF' > "$CONFIG_FILE"
-{
-    "mcpServers": {
-        "kali_mcp": {
-            "command": "python3",
-            "args": [
-                "/opt/MCP-Kali-Server/mcp_server.py",
-                "--server",
-                "http://localhost:5000/"
-            ]
-        }
-    }
+key_has_fpr() { # key_has_fpr FILE FINGERPRINT
+  gpg --batch --show-keys --with-colons "$1" 2>/dev/null |
+    awk -F: -v want="$2" '$1=="fpr" && $10==want {f=1} END {exit !f}'
 }
+
+# Write stdin to FILE only when the content differs.
+write_file() { # write_file FILE MODE
+  local tmp; tmp=$(mktemp) || return 1
+  cat >"$tmp"
+  if ! cmp -s "$tmp" "$1"; then install -D -m "$2" "$tmp" "$1" || { rm -f "$tmp"; return 1; }; fi
+  rm -f "$tmp"
+}
+
+# Run an apt action only if its simulation succeeds and removes nothing vital.
+apt_guarded() { # apt_guarded DESCRIPTION APT-ARGS...
+  local what=$1 sim removed vital; shift
+  if ! sim=$(LC_ALL=C apt_get -s "$@" 2>&1); then
+    printf '%s\n' "$sim" | tail -n 15
+    fail "$what: apt cannot find a consistent solution, nothing was changed"
+    return 1
+  fi
+  removed=$(awk '$1=="Remv"{print $2}' <<<"$sim")
+  vital=$(grep -E "$PROTECTED" <<<"$removed" | paste -sd' ')
+  if [[ -n $vital && $FORCE != yes ]]; then
+    fail "$what: refused because it would remove: $vital. Wait a day and retry (Kali rolling can be mid-transition), or use --force"
+    return 1
+  fi
+  if [[ -n $removed ]]; then info "$what will remove: $(paste -sd' ' <<<"$removed")"; fi
+  apt_get -y "$@" || { fail "$what: apt reported an error, see $LOG_FILE"; return 1; }
+}
+
+# --- APT sources ----------------------------------------------------------------
+source_files() { find /etc/apt/sources.list "$SRC_DIR" -maxdepth 1 -type f \
+  \( -name '*.list' -o -name '*.sources' \) 2>/dev/null; }
+
+active_lines() { sed -E '/^[[:space:]]*#/d' "$@" 2>/dev/null; }
+
+is_kali_source() { grep -Eq 'kali-(rolling|last-snapshot)' <<<"$(active_lines "$1")"; }
+
+ensure_kali_source() {
+  local f
+  while read -r f; do is_kali_source "$f" && { ok "Kali repository configured in $f"; return 0; }; done < <(source_files)
+  warn "No Kali repository was configured, so I added $SRC_DIR/kali.sources"
+  write_file "$SRC_DIR/kali.sources" 0644 <<'EOF'
+Types: deb
+URIs: http://http.kali.org/kali/
+Suites: kali-rolling
+Components: main contrib non-free non-free-firmware
+Signed-By: /usr/share/keyrings/kali-archive-keyring.gpg
+EOF
+}
+
+# Kali replaced its signing key in April 2025. Without the new one apt stops.
+ensure_kali_key() {
+  local ring=/usr/share/keyrings/kali-archive-keyring.gpg tmp
+  command -v gpg >/dev/null || return 0
+  key_has_fpr "$ring" "$KALI_KEY_FPR" && { ok "Kali signing key is current"; return 0; }
+  info "Fetching the current Kali signing key"
+  tmp=$(mktemp)
+  if download https://archive.kali.org/archive-keyring.gpg "$tmp" && key_has_fpr "$tmp" "$KALI_KEY_FPR"; then
+    cat "$tmp" >"$ring" && chmod 0644 "$ring" && ok "Kali signing key replaced"
+  else
+    fail "Could not fetch a Kali signing key with the expected fingerprint"
+  fi
+  rm -f "$tmp"
+}
+
+# Debian or Ubuntu repositories mixed into Kali are a classic cause of breakage.
+foreign_sources() {
+  local f
+  while read -r f; do
+    if grep -Eq '(deb|ftp[a-z0-9.]*|security)\.debian\.org|archive\.ubuntu\.com|ppa\.launchpad' <<<"$(active_lines "$f")"; then echo "$f"; fi
+  done < <(source_files)
+}
+
+test_source() { # refresh one source file on its own, in a scratch directory
+  local lists rc
+  lists=$(mktemp -d) && chmod 755 "$lists" && mkdir "$lists/partial"
+  LC_ALL=C apt-get update --error-on=any -o Acquire::Retries=2 \
+    -o Dir::Etc::sourcelist="$1" -o Dir::Etc::sourceparts=/dev/null \
+    -o Dir::State::lists="$lists" -o APT::Update::Post-Invoke-Success::= </dev/null 2>&1
+  rc=$?
+  rm -rf "$lists"
+  return $rc
+}
+
+# Refresh package lists. A third-party repository that is permanently broken
+# (bad signature, gone) is renamed to *.disabled so it cannot block Kali.
+apt_update() {
+  local f out kali_ok=no
+  step "Refreshing package lists"
+  if apt_get update --error-on=any; then ok "All repositories refreshed"; return 0; fi
+  while read -r f; do
+    if out=$(test_source "$f"); then
+      is_kali_source "$f" && kali_ok=yes
+    elif is_kali_source "$f"; then
+      printf '%s\n' "$out" | grep -E '^[EW]:' | head -n 5
+    elif [[ $f != /etc/apt/sources.list ]] &&
+         grep -Eq 'NO_PUBKEY|not signed|Sub-process .*(sqv|gpgv)|signature|does not have a Release file|404 |410 ' <<<"$out"; then
+      mv "$f" "$f.disabled" &&
+        warn "Disabled broken repository $f (rename $f.disabled back to restore it): $(grep -m1 '^[EW]:' <<<"$out")"
+    else
+      warn "Repository in $f is not reachable right now"
+    fi
+  done < <(source_files)
+  if [[ $kali_ok != yes ]]; then
+    fail "The Kali repository cannot be refreshed. Check network, DNS and clock. No packages will be changed"
+    return 1
+  fi
+  apt_get update || true
+  ok "Kali package lists are current"
+}
+
+# --- Repair -------------------------------------------------------------------
+repair() {
+  local f home left
+  step "Repairing the package system"
+  mkdir -p "$WORK_DIR"
+  dpkg --configure -a --force-confdef --force-confold || warn "Some packages could not be configured yet"
+  ensure_kali_source
+  ensure_kali_key
+
+  # The older script trusted Oracle's key for every repository on the system.
+  if [[ -e /etc/apt/trusted.gpg.d/oracle_vbox_2016.asc ]]; then
+    rm -f /etc/apt/trusted.gpg.d/oracle_vbox_2016.asc
+    ok "Removed the system-wide Oracle key (Kali ships its own VirtualBox)"
+  fi
+
+  # The older script put a 2021 Compose plugin in front of Kali's version.
+  for home in /root "$TARGET_HOME"; do
+    f=$home/.docker/cli-plugins/docker-compose
+    if [[ -f $f ]] && grep -aqF 'v2.0.1' "$f"; then
+      rm -f "$f"; ok "Removed outdated Docker Compose 2.0.1 from $home"
+    fi
+  done
+
+  if ! apt-get check >/dev/null 2>&1; then
+    apt_guarded "Fixing broken dependencies" --fix-broken install || true
+  fi
+
+  # Debian 12 library that the older script forced in. Kali does not ship it.
+  if is_installed libvpx7; then
+    left=$(LC_ALL=C apt_get -s remove libvpx7 2>/dev/null | awk '$1=="Remv"{print $2}' | paste -sd' ')
+    if [[ $left == libvpx7 ]]; then
+      apt_get -y remove libvpx7 >/dev/null && ok "Removed Debian 12 leftover libvpx7"
+    else
+      warn "libvpx7 from Debian 12 is still needed by: $left"
+    fi
+  fi
+}
+
+# --- Health report --------------------------------------------------------------
+check_health() {
+  local held obsolete sim foreign
+  step "Checking update health"
+  if [[ -z $(dpkg --audit) ]]; then ok "No half-installed packages"; else fail "dpkg reports half-installed packages, run --repair"; fi
+  if apt-get check >/dev/null 2>&1; then ok "Dependencies are consistent"; else fail "Broken dependencies, run --repair"; fi
+  held=$(apt-mark showhold | paste -sd' ')
+  [[ -z $held ]] || warn "Held packages can block upgrades: $held (release with: sudo apt-mark unhold NAME)"
+  foreign=$(foreign_sources | paste -sd' ')
+  [[ -z $foreign ]] || warn "Debian or Ubuntu repositories are mixed into Kali: $foreign"
+  obsolete=$(apt list '?obsolete' 2>/dev/null | awk -F/ 'NR>1{print $1}' | paste -sd' ')
+  [[ -z $obsolete ]] || info "Not in any repository, so apt never updates them: $obsolete"
+  if sim=$(LC_ALL=C apt_get -s full-upgrade 2>&1); then
+    ok "Next upgrade is solvable: $(grep -E '^[0-9]+ (upgraded|newly)|^  Upgrading:|Summary' <<<"$sim" | tail -n1)"
+  else
+    fail "The next full-upgrade cannot be resolved"
+  fi
+}
+
+# --- Update -------------------------------------------------------------------
+free_mb() { df -Pm "$1" | awk 'NR==2{print $4}'; }
+
+update_kali() {
+  local foreign
+  step "Upgrading Kali"
+  foreign=$(foreign_sources | paste -sd' ')
+  if [[ -n $foreign && $FORCE != yes ]]; then
+    fail "Upgrade refused: remove the Debian or Ubuntu repositories in $foreign first, or use --force"; return 1
+  fi
+  if (( $(free_mb /) < MIN_FREE_MB )); then
+    apt-get clean
+    if (( $(free_mb /) < MIN_FREE_MB )); then
+      fail "Upgrade refused: only $(free_mb /) MB free on /, need $MIN_FREE_MB"; return 1
+    fi
+  fi
+  if mountpoint -q /boot && (( $(free_mb /boot) < 200 )); then
+    apt_guarded "Clearing old kernels" autoremove || true
+    (( $(free_mb /boot) >= 200 )) || { fail "Upgrade refused: /boot has under 200 MB free"; return 1; }
+  fi
+  # DKMS drivers (VirtualBox, Wi-Fi) need headers for each new kernel. The
+  # meta package follows the kernel. linux-headers-$(uname -r) does not.
+  if is_installed dkms && ! is_installed "linux-headers-$ARCH"; then
+    apt_guarded "Installing kernel headers" install --no-remove "linux-headers-$ARCH" || true
+  fi
+  apt_guarded "Full upgrade" full-upgrade || return 1
+  apt_guarded "Removing unused packages" autoremove || true
+  ok "Kali is up to date"
+}
+
+# --- Packages -------------------------------------------------------------------
+install_packages() {
+  local pkg cand todo=() missing=()
+  step "Installing Kali packages"
+  for pkg in "$@"; do
+    is_installed "$pkg" && continue
+    cand=$(LC_ALL=C apt-cache policy "$pkg" | awk '/Candidate:/{print $2}')
+    if [[ -z $cand || $cand == '(none)' ]]; then missing+=("$pkg"); else todo+=("$pkg"); fi
+  done
+  (( ${#missing[@]} == 0 )) || warn "Not in Kali right now, skipped: ${missing[*]}"
+  (( ${#todo[@]} )) || { ok "All available packages are already installed"; return 0; }
+  info "Installing ${#todo[@]} packages"
+  # One transaction is much faster. If it cannot resolve, go one by one.
+  if apt_get -s install --no-remove "${todo[@]}" >/dev/null 2>&1 &&
+     apt_get -y install --no-remove "${todo[@]}"; then
+    ok "Installed ${#todo[@]} packages"; return 0
+  fi
+  info "Batch install did not work, trying packages one at a time"
+  for pkg in "${todo[@]}"; do
+    is_installed "$pkg" && continue
+    if apt_get -s install --no-remove "$pkg" >/dev/null 2>&1 && apt_get -y install --no-remove "$pkg"; then
+      ok "$pkg"
+    else
+      warn "Skipped $pkg: it fails to install or conflicts with something you have"
+    fi
+  done
+}
+
+# Install a vendor .deb through apt, and only if it fits this system.
+install_deb() { # install_deb PACKAGE URL
+  local pkg=$1 file="$WORK_DIR/$1.deb"
+  is_installed "$pkg" && { ok "$pkg is already installed"; return 0; }
+  [[ -n $2 ]] || { warn "$pkg: could not find a download link"; return 1; }
+  info "Downloading $pkg"
+  if ! download "$2" "$file" || [[ $(dpkg-deb -f "$file" Package 2>/dev/null) != "$pkg" ]]; then
+    rm -f "$file"; warn "$pkg: download failed or was not the expected package"; return 1
+  fi
+  if apt_get -s install --no-remove "$file" >/dev/null 2>&1 && apt_get -y install --no-remove "$file"; then
+    ok "Installed $pkg"
+  else
+    warn "$pkg does not fit the current Kali release, skipped"
+  fi
+  rm -f "$file"
+}
+
+install_claude_desktop() {
+  local ring=/usr/share/keyrings/claude-desktop-archive-keyring.asc tmp
+  if ! key_has_fpr "$ring" "$CLAUDE_KEY_FPR"; then
+    tmp=$(mktemp)
+    if download https://downloads.claude.ai/claude-desktop/key.asc "$tmp" && key_has_fpr "$tmp" "$CLAUDE_KEY_FPR"; then
+      install -m 0644 "$tmp" "$ring"; rm -f "$tmp"
+    else
+      rm -f "$tmp"; warn "Claude Desktop: signing key could not be verified, skipped"; return 1
+    fi
+  fi
+  write_file "$SRC_DIR/claude-desktop.list" 0644 <<EOF
+deb [arch=amd64,arm64 signed-by=$ring] https://downloads.claude.ai/claude-desktop/apt/stable stable main
+EOF
+  apt_get update >/dev/null 2>&1
+  install_packages claude-desktop
+}
+
+# Add the Kali MCP server without touching the rest of an existing config.
+configure_mcp() {
+  local dir="$TARGET_HOME/.config/Claude" cfg tmp
+  cfg=$dir/claude_desktop_config.json
+  as_user mkdir -p "$dir"
+  [[ -s $cfg ]] || echo '{}' | as_user tee "$cfg" >/dev/null
+  # Keep a working entry. Replace one that points at a file that is not there.
+  if jq -e '.mcpServers.kali_mcp' "$cfg" >/dev/null 2>&1 &&
+     { [[ -f /opt/MCP-Kali-Server/mcp_server.py ]] || ! grep -q '/opt/MCP-Kali-Server' "$cfg"; }; then ok "Kali MCP server already configured"; return 0; fi
+  tmp=$(mktemp)
+  if jq '.mcpServers.kali_mcp = {command:"mcp-server", args:["--server","http://localhost:5000/"]}' "$cfg" >"$tmp"; then
+    cp -p "$cfg" "$cfg.bak"
+    as_user tee "$cfg" <"$tmp" >/dev/null && ok "Kali MCP server added to Claude Desktop (start it with: sudo systemctl start kali-server-mcp)"
+  else
+    warn "$cfg is not valid JSON, left unchanged"
+  fi
+  rm -f "$tmp"
+}
+
+install_apps() {
+  local slack_url
+  step "Installing desktop apps"
+  if [[ $ARCH == amd64 ]]; then
+    install_deb google-chrome-stable https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+    install_deb zoom https://zoom.us/client/latest/zoom_amd64.deb
+    install_deb discord 'https://discord.com/api/download?platform=linux&format=deb'
+    if ! is_installed slack-desktop; then
+      slack_url=$(curl -fsSL --max-time 30 'https://slack.com/downloads/instructions/linux?build=deb&ddl=1' 2>/dev/null |
+        grep -oE 'https://downloads\.slack-edge\.com/[^"<> ]+amd64\.deb' | head -n1)
+      install_deb slack-desktop "$slack_url"
+    fi
+    install_deb nrich https://gitlab.com/api/v4/projects/33695681/packages/generic/nrich/latest/nrich_latest_x86_64.deb
+    [[ $INSTALL_WKHTMLTOX != yes ]] ||
+      install_deb wkhtmltox https://github.com/wkhtmltopdf/packaging/releases/download/0.12.6.1-3/wkhtmltox_0.12.6.1-3.bookworm_amd64.deb
+  fi
+  install_deb cloudflared "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$ARCH.deb"
+  install_claude_desktop && configure_mcp
+
+  if [[ ! -d /opt/Postman && $ARCH == amd64 ]]; then
+    if download https://dl.pstmn.io/download/latest/linux64 "$WORK_DIR/postman.tgz" && tar -xzf "$WORK_DIR/postman.tgz" -C /opt; then
+      ok "Installed Postman"
+    else
+      warn "Postman: download failed"
+    fi
+    rm -f "$WORK_DIR/postman.tgz"
+  fi
+  [[ ! -x /opt/Postman/Postman ]] || command -v postman >/dev/null || ln -s /opt/Postman/Postman /usr/local/bin/postman
+}
+
+install_user_tools() {
+  step "Installing user tools for $TARGET_USER"
+  if as_user sh -c 'command -v updog' >/dev/null; then ok "updog is already installed"
+  elif as_user pipx install updog; then ok "Installed updog"
+  else warn "updog: pipx install failed"; fi
+
+  if [[ -x $TARGET_HOME/go/bin/uncover ]]; then ok "uncover is already installed"
+  elif as_user go install github.com/projectdiscovery/uncover/cmd/uncover@latest; then ok "Installed uncover"
+  else warn "uncover: go install failed"; fi
+
+  # Other scripts in this repository look for gowitness here.
+  if [[ -d /opt/365 && ! -e /opt/365/gowitness ]] && command -v gowitness >/dev/null; then
+    ln -s "$(command -v gowitness)" /opt/365/gowitness
+  fi
+}
+
+install_virtualbox() {
+  step "VirtualBox"
+  if systemd-detect-virt -q; then
+    ok "This is a virtual machine ($(systemd-detect-virt)), VirtualBox is not needed"; return 0
+  fi
+  install_packages "linux-headers-$ARCH" virtualbox virtualbox-dkms virtualbox-qt
+  ! getent group vboxusers >/dev/null || usermod -aG vboxusers "$TARGET_USER"
+}
+
+# --- Settings -------------------------------------------------------------------
+configure_system() {
+  local tmp
+  step "Applying system settings"
+  if ! { timedatectl set-timezone "$TIMEZONE" && timedatectl set-ntp true; }; then warn "Could not set timezone or time sync"; fi
+  if [[ -f /etc/locale.gen ]]; then
+    sed -i 's/^# *\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen
+    { locale-gen && update-locale LANG=en_US.UTF-8 LC_TIME=en_US.UTF-8; } >/dev/null || warn "Could not set the locale"
+  fi
+
+  if [[ $DISABLE_IPV6 == yes ]]; then
+    # Loopback keeps IPv6, because some local services bind to ::1.
+    write_file /etc/sysctl.d/99-disable-ipv6.conf 0644 <<'EOF'
+net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+net.ipv6.conf.lo.disable_ipv6 = 0
+EOF
+    sysctl -q -p /etc/sysctl.d/99-disable-ipv6.conf || warn "IPv6 setting applies after a reboot"
+  fi
+  if [[ $NET_OPTIMIZER == yes && -f /opt/365/kali-internet-optimizer.sh && ! -f /etc/sysctl.d/99-network-optimization.conf ]]; then
+    bash /opt/365/kali-internet-optimizer.sh >/dev/null 2>&1 || warn "The internet optimizer reported an error"
+  fi
+
+  if [[ $NOPASSWD_SUDO == yes ]]; then
+    tmp=$(mktemp); echo "$TARGET_USER ALL=(ALL) NOPASSWD:ALL" >"$tmp"
+    if visudo -cqf "$tmp"; then install -m 0440 "$tmp" "/etc/sudoers.d/$TARGET_USER"; else warn "sudoers entry was not valid"; fi
+    rm -f "$tmp"
+  fi
+
+  if [[ -d /etc/ssh ]]; then
+    [[ $ROOT_SSH != yes ]] || echo 'PermitRootLogin yes' | write_file /etc/ssh/sshd_config.d/50-kali-setup.conf 0644
+    if sshd -t; then systemctl enable ssh >/dev/null 2>&1; systemctl restart ssh || warn "ssh did not restart"
+    else rm -f /etc/ssh/sshd_config.d/50-kali-setup.conf; warn "ssh rejected the new setting, removed it"; fi
+  fi
+
+  if [[ $AUTOLOGIN == yes && -d /etc/lightdm ]]; then
+    write_file /etc/lightdm/lightdm.conf.d/50-kali-setup.conf 0644 <<EOF
+[Seat:*]
+autologin-user=$TARGET_USER
+autologin-user-timeout=0
+EOF
+    groupadd -rf autologin && usermod -aG autologin "$TARGET_USER"
+  fi
+
+  write_file /etc/xdg/autostart/kali-setup-no-blanking.desktop 0644 <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Disable screen blanking
+Exec=sh -c "xset s off; xset s noblank; xset -dpms"
+NoDisplay=true
 EOF
 
-# Verify the output
-echo "--------------------------------"
-echo "Current Configuration:"
-cat "$CONFIG_FILE"
-echo
+  if is_installed docker.io; then
+    systemctl disable --now docker.socket docker.service >/dev/null 2>&1
+    ! ip link show docker0 >/dev/null 2>&1 || ip link delete docker0
+    ok "Docker is installed but off at boot (start with: sudo systemctl start docker)"
+  fi
+}
 
-echo "Enabling Autologin..."
-# Use sed to replace the value regardless of whether it's commented or not
-sudo sed -i 's/^#*autologin-user=.*/autologin-user=kali/' /etc/lightdm/lightdm.conf
-sudo sed -i 's/^#*autologin-user-timeout=.*/autologin-user-timeout=0/' /etc/lightdm/lightdm.conf
+# Keep our lines between markers so a rerun replaces them instead of adding more.
+configure_shell() {
+  local rc
+  step "Updating shell profiles"
+  for rc in "$TARGET_HOME/.zshrc" "$TARGET_HOME/.bashrc"; do
+    [[ -f $rc ]] || continue
+    sed -i '/^# >>> kali-setup >>>$/,/^# <<< kali-setup <<<$/d' "$rc"
+    cat >>"$rc" <<'EOF'
+# >>> kali-setup >>>
+export GOPATH="$HOME/go"
+export PATH="$HOME/.local/bin:$PATH:$GOPATH/bin"
+export LANG=en_US.UTF-8 LC_TIME=en_US.UTF-8
+hostname -I
+# <<< kali-setup <<<
+EOF
+    ok "$rc"
+  done
+}
 
-# Create the autologin group if it doesn't exist and add kali
-sudo groupadd -r autologin 2> /dev/null
-sudo gpasswd -a kali autologin
+configure_nmap() {
+  local lua=/usr/share/nmap/nselib/http.lua dir="$TARGET_HOME/Desktop/testing/nmapscans" tmp
+  local ua='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36'
+  step "Configuring Nmap"
+  as_user mkdir -p "$dir"
+  [[ -s $dir/nmap-bootstrap.xsl ]] ||
+    as_user curl -fsSL --retry 3 -o "$dir/nmap-bootstrap.xsl" \
+      https://raw.githubusercontent.com/aryanguenthner/nmap-bootstrap-xsl/stable/nmap-bootstrap.xsl ||
+    warn "Could not download nmap-bootstrap.xsl"
+  [[ $NMAP_BROWSER_UA == yes && -f $lua ]] || return 0
+  # Match the setting by name. Its line number moves between Nmap versions, and
+  # the older script overwrote line 160 whatever it held. Nmap upgrades restore
+  # the original file, so --update and --setup apply this again.
+  tmp=$(mktemp)
+  sed -E "s|^(local )?USER_AGENT = stdnse\.get_script_args\(.http\.useragent.\) or .*|USER_AGENT = stdnse.get_script_args('http.useragent') or \"$ua\"|" "$lua" >"$tmp"
+  if [[ $(grep -cF "$ua" "$tmp") == 1 ]]; then
+    cmp -s "$tmp" "$lua" || cat "$tmp" >"$lua"
+    ok "Nmap uses a browser user agent"
+  else
+    warn "Nmap changed its http.lua, user agent left at the default"
+  fi
+  rm -f "$tmp"
+}
 
-echo "Autologin configured successfully"
-echo
+system_info() {
+  local geo
+  step "System information"
+  [[ ! -d $TARGET_HOME/Desktop ]] || dmidecode -s bios-version 2>/dev/null | as_user tee "$TARGET_HOME/Desktop/bios-information.txt"
+  geo=$(curl -fsS --max-time 8 https://ipinfo.io/json 2>/dev/null) || geo='{}'
+  jq -r '"Public IP: \(.ip // "unavailable")\nLocation:  \(.city // "?"), \(.region // "?"), \(.country // "?")"' <<<"$geo" 2>/dev/null
+  echo "Local IP:  $(hostname -I 2>/dev/null | awk '{print $1}')"
+  echo "Subnet:    $(ip -4 route show scope link 2>/dev/null | awk '$1!="169.254.0.0/16"{print $1; exit}')"
+}
 
-echo -e "\nexport LC_ALL=en_US.UTF-8\nexport LANG=en_US.UTF-8" >> ~/.zshrc
-source ~/.zshrc
+install_extras() {
+  local entry url dir
+  step "Extra Git repositories in /opt"
+  command -v git >/dev/null || { fail "git is not installed, run --setup first"; return 1; }
+  for entry in "${EXTRA_REPOS[@]}"; do
+    read -r url dir <<<"$entry"
+    if [[ -d /opt/$dir/.git ]]; then
+      if git -C "/opt/$dir" pull -q --ff-only; then ok "$dir updated"; else warn "$dir: could not update"; fi
+    elif GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 "$url" "/opt/$dir"; then ok "$dir cloned"
+    else warn "$dir: could not clone $url"; fi
+  done
+}
 
-# Kali Setup Finish Time
-date | tee kali-setup-finish-date.txt
-echo
-echo "Buy me a coffee"
-reboot
-# Just in case DNS issues: nano -c /etc/resolvconf/resolv.conf.d/head
-# Gucci Mang
-# Pay me later
-# https://sites.google.com/site/gdocs2direct/
-# Printer Hacks
-# sudo usermod -aG lpadmin kali      
-# sudo /etc/init.d/cups restart
+# --- Main ---------------------------------------------------------------------
+summary() {
+  step "Summary"
+  local m
+  for m in ${WARNINGS[@]+"${WARNINGS[@]}"}; do printf '\033[33m[warn]\033[0m %s\n' "$m"; done
+  for m in ${FAILURES[@]+"${FAILURES[@]}"}; do printf '\033[31m[fail]\033[0m %s\n' "$m"; done
+  (( ${#FAILURES[@]} )) || ok "Finished with ${#WARNINGS[@]} warnings"
+  info "Full log: $LOG_FILE"
+  [[ ! -e /var/run/reboot-required ]] || info "A reboot is needed to finish the update"
+}
+
+usage() { sed -n '3,16s/^# \{0,1\}//p' "$0"; }
+
+main() {
+  local mode='' reboot=no arg choice
+  for arg in "$@"; do
+    case $arg in
+      --check|--repair|--update|--setup|--extras|--all) mode=${arg#--} ;;
+      --reboot) reboot=yes ;;
+      --force) FORCE=yes ;;
+      -h|--help) usage; return 0 ;;
+      *) echo "Unknown option: $arg" >&2; usage; return 2 ;;
+    esac
+  done
+  if (( EUID != 0 )); then exec sudo -- bash "$0" "$@"; fi
+  if ! grep -q '^ID=kali' /etc/os-release; then echo "This script is only for Kali Linux." >&2; return 1; fi
+
+  if [[ -z $mode && -t 0 ]]; then
+    printf '%s\n' '1) Update Kali' '2) Kali setup' '3) Extra Git repositories' '4) Everything' '5) Check update health' '6) Repair'
+    read -r -t 60 -p 'Choose [2]: ' choice || choice=''
+    case ${choice:-2} in
+      1) mode=update ;; 2) mode=setup ;; 3) mode=extras ;; 4) mode=all ;; 5) mode=check ;; 6) mode=repair ;;
+      *) echo "Not a menu option" >&2; return 2 ;;
+    esac
+  fi
+  mode=${mode:-setup}
+
+  exec 9>/run/kali-setup.lock
+  flock -n 9 || { echo "Another copy of this script is running." >&2; return 1; }
+
+  # Set up the desktop user, not root. Under sudo, $HOME is /root.
+  TARGET_USER=${TARGET_USER:-${SUDO_USER:-kali}}
+  [[ $TARGET_USER != root ]] || TARGET_USER=kali
+  TARGET_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)
+  [[ -d $TARGET_HOME ]] || { echo "User $TARGET_USER has no home directory. Set TARGET_USER=name." >&2; return 1; }
+  ARCH=$(dpkg --print-architecture)
+
+  exec > >(tee -a "$LOG_FILE") 2>&1
+  echo "kali-setup --$mode for $TARGET_USER, $(date)"
+  mkdir -p "$WORK_DIR"; cd / || return 1
+
+  case $mode in
+    check)  check_health ;;
+    extras) install_extras ;;
+    repair) repair; apt_update; check_health ;;
+    update|setup|all)
+      repair
+      if apt_update && update_kali; then
+        if [[ $mode != update ]]; then
+          install_packages "${PACKAGES[@]}"
+          system_info
+          [[ $INSTALL_APPS != yes ]] || install_apps
+          install_user_tools
+          install_virtualbox
+          configure_system
+          configure_shell
+        fi
+        configure_nmap
+        [[ $mode != all ]] || install_extras
+      fi
+      check_health ;;
+  esac
+  summary
+  (( ${#FAILURES[@]} == 0 )) || return 1
+  if [[ $reboot == yes ]]; then systemctl reboot; fi
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
